@@ -95,10 +95,10 @@ try
     // STAGE 3: 03-remediate (Human-gated)
     Console.Write("\nEnter remediation instruction (e.g., 'Create a GitHub issue') or press Enter to skip: ");
     var instruction = Console.ReadLine()?.Trim();
-    if (string.IsNullOrWhiteSpace(instruction)) return;
+    if (string.IsNullOrWhiteSpace(instruction)) { Console.WriteLine("[ICM] Stage 3 skipped."); return; }
 
     await ExecuteStageAsync(
-        "03-remediate", "stages/03-remediate/STAGE.md", ["create_issue"],
+        "03-remediate", "stages/03-remediate/STAGE.md", ["create_issue", "issue_write"],
         $"Target repository: {profile.Repo}\nHuman-approved instruction: {instruction}\n\n## Reviewed RCA (02-rca.md)\n{await File.ReadAllTextAsync(rcaPath)}",
         Path.Combine(runDir, "03-action-log.md"));
 
@@ -315,3 +315,4 @@ static string FindRepoRoot()
 
     throw new DirectoryNotFoundException("Could not locate repo root containing appsettings.json and src/.");
 }
+

@@ -1,13 +1,13 @@
 ﻿---
 stage: 03-remediate
-tools: [create_issue]
+tools: [create_issue, issue_write]
 inputs: [runs/<run-id>/02-rca.md]
 output: runs/<run-id>/03-action-log.md
 ---
 # Job
-Execute only the remediation action explicitly approved by the human after reviewing `02-rca.md`.
+Execute the human-approved remediation action based on `02-rca.md`.
 
 # Rules
-1. Re-read `runs/<run-id>/02-rca.md` (the human may have edited the fix plan).
-2. Ask for explicit confirmation before calling `create_issue` or modifying workflow files.
-3. Log the result in `runs/<run-id>/03-action-log.md`.
+1. Read `runs/<run-id>/02-rca.md` (including any human edits).
+2. Immediately call `issue_write` (or `create_issue`) with a clear title and concise Markdown body from the RCA. Do NOT ask for confirmation in text first—the runtime enforces the `[y/N]` approval gate automatically before executing the tool.
+3. After the tool finishes (or if denied), output a brief summary (including the created issue URL) for `03-action-log.md`.
