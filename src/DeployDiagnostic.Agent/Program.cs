@@ -1,21 +1,21 @@
-﻿using DeployDiagnostic.Agent;
+﻿using System.ComponentModel;
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using Google.GenAI;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
 using ModelContextProtocol.Client;
-using OpenAI;
-using System.ClientModel;
-using System.Text.RegularExpressions;
-using System.Text;
 
 Console.OutputEncoding = Encoding.UTF8;
 Console.InputEncoding = Encoding.UTF8;
 
-// 1. Load appsettings.json (from repo root), User Secrets, and Env Vars
-var repoRoot = FindRepoRoot();
+// Anchor working directory to repo root so all relative ICM paths (stages/, reference/, runs/) work from anywhere
+Directory.SetCurrentDirectory(FindRepoRoot());
 
 var configRoot = new ConfigurationBuilder()
-    .SetBasePath(repoRoot)
+    .SetBasePath(Directory.GetCurrentDirectory())
     .AddJsonFile("appsettings.json", optional: false)
     .AddUserSecrets<Program>()
     .AddEnvironmentVariables()
@@ -24,41 +24,19 @@ var configRoot = new ConfigurationBuilder()
 var settings = configRoot.Get<AgentConfig>()
     ?? throw new InvalidOperationException("Failed to bind appsettings.json.");
 
-// 2. Parse CLI args: --project <key> OR --repo <owner/repo> [--skill <path>]
-var projectKey = GetArgValue(args, "--project");
-var adHocRepo = GetArgValue(args, "--repo");
-var adHocSkill = GetArgValue(args, "--skill");
+var projects = new Dictionary<string, ProjectProfile>(
+    JsonSerializer.Deserialize<Dictionary<string, ProjectProfile>>(
+        await File.ReadAllTextAsync("reference/projects.json"),
+        new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? [],
+    StringComparer.OrdinalIgnoreCase);
 
-ProjectProfile profile;
-if (!string.IsNullOrWhiteSpace(projectKey) && settings.Projects.TryGetValue(projectKey, out var configured))
-{
-    profile = configured;
-}
-else if (!string.IsNullOrWhiteSpace(adHocRepo))
-{
-    profile = new ProjectProfile
-    {
-        Repo = adHocRepo,
-        Skill = adHocSkill ?? "skills/react-swa/SKILL.md"
-    };
-}
-else if (settings.Projects.Count == 1)
-{
-    profile = settings.Projects.Values.First();
-}
-else
-{
-    Console.WriteLine($"Available projects: {string.Join(", ", settings.Projects.Keys)}");
-    Console.Write("Enter project name or owner/repo: ");
-    var input = Console.ReadLine()?.Trim() ?? "";
-    profile = settings.Projects.TryGetValue(input, out var picked)
-        ? picked
-        : new ProjectProfile { Repo = input };
-}
+var (projectKey, profile) = SelectProject(args, projects);
 
-// 3. Dynamically connect to all configured MCP servers
 var mcpClients = new List<McpClient>();
-var toolMap = new Dictionary<string, AIFunction>(StringComparer.OrdinalIgnoreCase);
+var toolMap = new Dictionary<string, AIFunction>(StringComparer.OrdinalIgnoreCase)
+{
+    ["check_service_health"] = AIFunctionFactory.Create(CheckServiceHealthAsync, "check_service_health")
+};
 
 try
 {
@@ -68,318 +46,272 @@ try
             ? new HttpClientTransport(new HttpClientTransportOptions
             {
                 Name = server.Name,
-                Endpoint = new Uri(server.Endpoint ?? throw new InvalidOperationException($"Missing Endpoint for {server.Name}")),
+                Endpoint = new Uri(server.Endpoint!),
                 AdditionalHeaders = ResolvePlaceholders(server.Headers, configRoot)
             })
             : new StdioClientTransport(new StdioClientTransportOptions
             {
                 Name = server.Name,
-                Command = server.Command ?? throw new InvalidOperationException($"Missing Command for {server.Name}"),
-                Arguments = server.Arguments ?? [],
-                WorkingDirectory = repoRoot
+                Command = server.Command!,
+                Arguments = server.Arguments ?? []
             });
 
         var client = await McpClient.CreateAsync(transport);
         mcpClients.Add(client);
-
         var tools = await client.ListToolsAsync();
-        foreach (var tool in tools)
-        {
-            toolMap[tool.Name] = tool;
-        }
+        foreach (var tool in tools) toolMap[tool.Name] = tool;
         Console.WriteLine($"[MCP] Connected to {server.Name} ({tools.Count} tools).");
     }
-    HashSet<string> allowedTools = new(StringComparer.OrdinalIgnoreCase)
-{
-    // GitHub MCP
-    "actions_list",
-    "actions_get",
-    "get_job_logs",
-    "get_file_contents",
-    "get_commit",
-    "create_issue",
 
-    // DeployOps MCP
-    "check_service_health",
-    "search_runbooks",
-    "save_incident_report"
-};
-
-    toolMap = toolMap
-        .Where(kv => allowedTools.Contains(kv.Key))
-        .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase);
-
-    Console.WriteLine($"[MCP] Active tools after filtering: {toolMap.Count}");
-    // 4. Configure LLM client (Google AI Studio / OpenAI-compatible)
     var apiKey = configRoot[settings.AI.ApiKeyEnv]
         ?? throw new InvalidOperationException($"Missing secret/env var: {settings.AI.ApiKeyEnv}");
 
-    IChatClient chatClient = settings.AI.Provider.Equals("Gemini", StringComparison.OrdinalIgnoreCase)
-        ? new Client(apiKey: apiKey).AsIChatClient(settings.AI.Model)
-        : new OpenAIClient(
-                new ApiKeyCredential(apiKey),
-                new OpenAIClientOptions { Endpoint = new Uri(settings.AI.Endpoint) })
-            .GetChatClient(settings.AI.Model)
-            .AsIChatClient();
-
-    var chatOptions = new ChatOptions { Tools = [.. toolMap.Values] };
-
-    // 5. Load stack-specific SKILL.md
-    var skillPath = Path.Combine(repoRoot, profile.Skill);
-    var skillPrompt = await File.ReadAllTextAsync(skillPath);
-    List<ChatMessage> messages = [new(ChatRole.System, skillPrompt)];
-
-    var initialPrompt = $"List the last 3 failed deployment workflow runs in '{profile.Repo}', then do a deep-dive root cause analysis on ONLY the most recent failed run."; if (!string.IsNullOrWhiteSpace(profile.HealthUrl))
-        initialPrompt += $" Live health check URL: {profile.HealthUrl}.";
-    if (!string.IsNullOrWhiteSpace(profile.RunbookTag))
-        initialPrompt += $" Runbook category: {profile.RunbookTag}.";
-
-    string? userInput = initialPrompt;
+    IChatClient chatClient = new Client(apiKey: apiKey).AsIChatClient(settings.AI.Model);
     var writeKeywords = settings.Guardrails.WriteKeywords.ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-    // 6. Interactive loop around the Bounded Agent Loop
-    while (!string.IsNullOrWhiteSpace(userInput))
+    var runDir = Path.Combine("runs", $"{DateTime.UtcNow:yyyy-MM-dd-HHmm}-{projectKey}");
+    Directory.CreateDirectory(runDir);
+    Console.WriteLine($"[ICM] Run workspace: {runDir}");
+
+    // STAGE 1: 01-collect
+    var evidencePath = Path.Combine(runDir, "01-evidence.json");
+    await ExecuteStageAsync(
+        "01-collect", "stages/01-collect/STAGE.md",
+        ["actions_list", "get_job_logs", "get_commit", "get_file_contents", "check_service_health"],
+        $"Target repository: {profile.Repo}\nLive health URL: {profile.HealthUrl ?? "N/A"}\nOutput ONLY valid JSON.",
+        evidencePath, stripCodeFences: true);
+
+    if (!PauseForHumanReview(evidencePath, "Stage 2 (02-diagnose)")) return;
+
+    // STAGE 2: 02-diagnose (0 MCP tools — reads potentially edited 01-evidence.json + reference/runbooks/)
+    var rcaPath = Path.Combine(runDir, "02-rca.md");
+    await ExecuteStageAsync(
+        "02-diagnose", "stages/02-diagnose/STAGE.md", [],
+        $"## Collected Evidence (01-evidence.json)\n{await File.ReadAllTextAsync(evidencePath)}\n\n## Internal Reference Runbooks\n{LoadRunbooks(profile.RunbookTag)}",
+        rcaPath);
+
+    if (!PauseForHumanReview(rcaPath, "Stage 3 (03-remediate)")) return;
+
+    // STAGE 3: 03-remediate (Human-gated)
+    Console.Write("\nEnter remediation instruction (e.g., 'Create a GitHub issue') or press Enter to skip: ");
+    var instruction = Console.ReadLine()?.Trim();
+    if (string.IsNullOrWhiteSpace(instruction)) return;
+
+    await ExecuteStageAsync(
+        "03-remediate", "stages/03-remediate/STAGE.md", ["create_issue"],
+        $"Target repository: {profile.Repo}\nHuman-approved instruction: {instruction}\n\n## Reviewed RCA (02-rca.md)\n{await File.ReadAllTextAsync(rcaPath)}",
+        Path.Combine(runDir, "03-action-log.md"));
+
+    Console.WriteLine($"\n[ICM] Pipeline complete. Artifacts saved in: {runDir}");
+
+    async Task ExecuteStageAsync(string name, string stageFile, string[] allowedTools, string userInput, string outputPath, bool stripCodeFences = false)
     {
-        if (userInput.Equals("/clear", StringComparison.OrdinalIgnoreCase))
+        WriteColored($"\n================ STAGE: {name} ================", ConsoleColor.Green);
+
+        var scopedTools = toolMap
+            .Where(kv => allowedTools.Contains(kv.Key, StringComparer.OrdinalIgnoreCase))
+            .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase);
+
+        Console.WriteLine($"[Stage {name}] Tools: {(scopedTools.Count == 0 ? "None (pure file reasoning)" : string.Join(", ", scopedTools.Keys))}");
+
+        List<ChatMessage> messages = [new(ChatRole.System, await File.ReadAllTextAsync(stageFile)), new(ChatRole.User, userInput)];
+        var options = scopedTools.Count > 0 ? new ChatOptions { Tools = [.. scopedTools.Values] } : new ChatOptions();
+
+        var output = await RunAgentLoopAsync(messages, options, scopedTools);
+        if (stripCodeFences) output = StripMarkdownFences(output);
+
+        await File.WriteAllTextAsync(outputPath, output, Encoding.UTF8);
+        Console.WriteLine($"\n[Artifact Written] {outputPath}");
+    }
+
+    async Task<string> RunAgentLoopAsync(List<ChatMessage> messages, ChatOptions options, Dictionary<string, AIFunction> scopedTools)
+    {
+        var seenCalls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var maxChars = settings.Guardrails.MaxToolOutputChars;
+
+        for (int step = 1; step <= settings.Guardrails.MaxSteps; step++)
         {
-            messages = [new(ChatRole.System, skillPrompt)];
-            Console.WriteLine("[Session] Conversation history cleared.");
-            Console.Write("\nFollow-up (or press Enter to exit): ");
-            userInput = Console.ReadLine();
-            continue;
+            ChatResponse response;
+            try { response = await chatClient.GetResponseAsync(messages, options); }
+            catch (ClientError ex) when (ex.Message.Contains("Quota exceeded", StringComparison.OrdinalIgnoreCase))
+            {
+                WriteColored("\n[Rate Limit] Hit Gemini Free Tier TPM limit. Wait ~60s and retry.", ConsoleColor.Yellow);
+                return "Error: Rate limit exceeded.";
+            }
+
+            messages.AddMessages(response);
+            if (response.Usage is { } u)
+                WriteColored($"[Step {step} | Tokens] In: {u.InputTokenCount}, Out: {u.OutputTokenCount}", ConsoleColor.DarkGray);
+
+            var toolCalls = response.Messages.SelectMany(m => m.Contents.OfType<FunctionCallContent>()).ToList();
+            if (toolCalls.Count == 0)
+            {
+                Console.WriteLine($"\n{response.Text}");
+                return response.Text ?? "";
+            }
+
+            foreach (var call in toolCalls)
+            {
+                var normArgs = call.Arguments is { Count: > 0 }
+                    ? string.Join("&", call.Arguments.OrderBy(k => k.Key).Select(k => $"{k.Key}={k.Value}"))
+                    : "";
+                WriteColored($"[Step {step} | Tool] {call.Name}({normArgs})", ConsoleColor.Cyan);
+
+                object? result;
+                try
+                {
+                    if (!scopedTools.TryGetValue(call.Name, out var tool))
+                        result = $"Error: Tool '{call.Name}' not available in this stage.";
+                    else if (!seenCalls.Add($"{call.Name}|{normArgs}"))
+                        result = "Duplicate call blocked: already ran with identical arguments.";
+                    else if (writeKeywords.Any(k => call.Name.Contains(k, StringComparison.OrdinalIgnoreCase)) && !ConfirmWriteAction(call.Name))
+                        result = "User denied permission to execute this write action.";
+                    else
+                    {
+                        var text = (await tool.InvokeAsync(new AIFunctionArguments(call.Arguments)))?.ToString() ?? "";
+                        result = call.Name.Contains("log", StringComparison.OrdinalIgnoreCase)
+                            ? ExtractRelevantLogLines(text, maxChars)
+                            : text.Length > maxChars ? text[..maxChars] + "\n...[truncated]..." : text;
+                    }
+                }
+                catch (Exception ex) { result = $"Tool execution failed: {ex.Message}"; }
+
+                messages.Add(new ChatMessage(ChatRole.Tool, [new FunctionResultContent(call.CallId, result)]));
+            }
         }
 
-        messages.Add(new(ChatRole.User, userInput));
-        await RunAgentLoopAsync(chatClient, messages, chatOptions, toolMap, writeKeywords, settings.Guardrails);
-        
-        CompactToolHistory(messages);
-
-        Console.Write("\nFollow-up (or press Enter to exit): ");
-        userInput = Console.ReadLine();
+        messages.Add(new(ChatRole.User, "Tool step limit reached. Produce your required stage output now."));
+        var finalResp = await chatClient.GetResponseAsync(messages, new ChatOptions());
+        Console.WriteLine($"\n{finalResp.Text}");
+        return finalResp.Text ?? "";
     }
 }
 finally
 {
-    foreach (var client in mcpClients)
-    {
-        await client.DisposeAsync();
-    }
+    foreach (var client in mcpClients) await client.DisposeAsync();
 }
 
-static async Task RunAgentLoopAsync(
-    IChatClient client,
-    List<ChatMessage> messages,
-    ChatOptions options,
-    Dictionary<string, AIFunction> toolMap,
-    HashSet<string> writeKeywords,
-    GuardrailsConfig guardrails)
+[Description("Checks if a live deployment URL is reachable and returning valid content (e.g., a React SPA HTML page).")]
+static async Task<string> CheckServiceHealthAsync(
+    [Description("Full URL to check, e.g. 'https://my-app.azurestaticapps.net'")] string url)
 {
-    var seenCalls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-    for (int step = 1; step <= guardrails.MaxSteps; step++)
+    using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+    http.DefaultRequestHeaders.UserAgent.ParseAdd("DeployDiagnostic-HealthCheck/1.0");
+    var sw = Stopwatch.StartNew();
+    try
     {
-        ChatResponse response;
-        try
-        {
-            response = await client.GetResponseAsync(messages, options);
-        }
-        catch (Google.GenAI.ClientError ex) when (ex.Message.Contains("Quota exceeded", StringComparison.OrdinalIgnoreCase))
-        {
-            Console.ForegroundColor = ConsoleColor.Yellow;
-            Console.WriteLine("\n[Rate Limit] Hit Free Tier tokens-per-minute limit. Wait ~60s and try again (or type /clear to reset context).");
-            Console.ResetColor();
-            return;
-        }
-        catch (ClientResultException ex)
-        {
-            Console.ForegroundColor = ConsoleColor.Red;
-            Console.WriteLine($"HTTP {ex.Status} Error Body:\n{ex.GetRawResponse()?.Content}");
-            Console.ResetColor();
-            throw;
-        }
-        messages.AddMessages(response);
+        using var res = await http.GetAsync(url);
+        var body = await res.Content.ReadAsStringAsync();
+        sw.Stop();
+        var title = Regex.Match(body, @"<title>\s*(.*?)\s*</title>", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+        var isPlaceholder = body.Contains("Your Azure Static Web App is live", StringComparison.OrdinalIgnoreCase);
+        var verdict = res.IsSuccessStatusCode && !string.IsNullOrWhiteSpace(body) && !isPlaceholder ? "HEALTHY" : "UNHEALTHY";
+        return $"Verdict: {verdict} | Status: {(int)res.StatusCode} | Latency: {sw.ElapsedMilliseconds}ms | Title: {(title.Success ? title.Groups[1].Value.Trim() : "N/A")}";
+    }
+    catch (Exception ex) { return $"Verdict: UNHEALTHY | Error: {ex.Message}"; }
+}
 
-        if (response.Usage is { } usage)
-        {
-            Console.ForegroundColor = ConsoleColor.DarkGray;
-            Console.WriteLine($"[Step {step} | Tokens] In: {usage.InputTokenCount}, Out: {usage.OutputTokenCount}");
-            Console.ResetColor();
-        }
+static (string Key, ProjectProfile Profile) SelectProject(string[] args, Dictionary<string, ProjectProfile> projects)
+{
+    var projectKey = GetArgValue(args, "--project");
+    if (!string.IsNullOrWhiteSpace(projectKey) && projects.TryGetValue(projectKey, out var configured))
+        return (projectKey, configured);
 
-        var toolCalls = response.Messages
-            .SelectMany(m => m.Contents.OfType<FunctionCallContent>())
-            .ToList();
+    var adHocRepo = GetArgValue(args, "--repo");
+    if (!string.IsNullOrWhiteSpace(adHocRepo))
+        return (adHocRepo.Replace('/', '-'), new ProjectProfile { Repo = adHocRepo });
 
-        if (toolCalls.Count == 0)
-        {
-            Console.WriteLine($"\n{response.Text}");
-            return;
-        }
-
-        foreach (var call in toolCalls)
-        {
-            // Inside the for (int step = 1; ...) loop, for each call in toolCalls:
-            var normalizedArgs = call.Arguments is { Count: > 0 }
-                ? string.Join("&", call.Arguments.OrderBy(k => k.Key).Select(k => $"{k.Key}={k.Value}"))
-                : "";
-            var callSignature = $"{call.Name}|{normalizedArgs}";
-
-            Console.ForegroundColor = ConsoleColor.Cyan;
-            Console.WriteLine($"[Step {step} | Tool] {call.Name}({normalizedArgs})");
-            Console.ResetColor();
-
-            object? result;
-            try
-            {
-                if (!toolMap.TryGetValue(call.Name, out var tool))
-                {
-                    result = $"Error: Tool '{call.Name}' not available.";
-                }
-                else if (!seenCalls.Add(callSignature))
-                {
-                    // Prevent duplicate-call token snowball
-                    result = "Duplicate call blocked: you already ran this exact tool with the same arguments. Use the previous result or change parameters (e.g., use status='failure').";
-                }
-                else if (writeKeywords.Any(k => call.Name.Contains(k, StringComparison.OrdinalIgnoreCase))
-                         && !ConfirmWriteAction(call))
-                {
-                    result = "User denied permission to execute this write action.";
-                }
-                else
-                {
-                    var raw = await tool.InvokeAsync(new AIFunctionArguments(call.Arguments));
-                    var text = raw?.ToString() ?? "";
-
-                    if (call.Name.Contains("log", StringComparison.OrdinalIgnoreCase))
-                    {
-                        result = ExtractRelevantLogLines(text, guardrails.MaxToolOutputChars);
-                    }
-                    else if (text.Length > guardrails.MaxToolOutputChars)
-                    {
-                        result = text[..guardrails.MaxToolOutputChars] + "\n...[truncated remaining items]...";
-                    }
-                    else
-                    {
-                        result = text;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                result = $"Tool execution failed: {ex.Message}";
-            }
-
-            messages.Add(new ChatMessage(ChatRole.Tool, [new FunctionResultContent(call.CallId, result)]));
-        }
+    if (projects.Count == 1)
+    {
+        var single = projects.First();
+        return (single.Key, single.Value);
     }
 
-    Console.ForegroundColor = ConsoleColor.Yellow;
-    Console.WriteLine("\n[Guardrail] Reached MaxSteps — generating final report from collected evidence...");
+    Console.WriteLine($"Available projects: {string.Join(", ", projects.Keys)}");
+    Console.Write("Enter project name or owner/repo: ");
+    var input = Console.ReadLine()?.Trim() ?? "";
+    return projects.TryGetValue(input, out var picked)
+        ? (input, picked)
+        : (input.Replace('/', '-'), new ProjectProfile { Repo = input });
+}
+
+static bool PauseForHumanReview(string artifactPath, string nextStage)
+{
+    WriteColored($"\n[Human Edit Surface] Inspect/edit '{artifactPath}', then press Enter for {nextStage} (or 'q' to stop): ", ConsoleColor.Yellow, newLine: false);
+    return !string.Equals(Console.ReadLine()?.Trim(), "q", StringComparison.OrdinalIgnoreCase);
+}
+
+static bool ConfirmWriteAction(string toolName)
+{
+    WriteColored($"Approve write tool '{toolName}'? [y/N]: ", ConsoleColor.Yellow, newLine: false);
+    return string.Equals(Console.ReadLine()?.Trim(), "y", StringComparison.OrdinalIgnoreCase);
+}
+
+static void WriteColored(string text, ConsoleColor color, bool newLine = true)
+{
+    Console.ForegroundColor = color;
+    if (newLine) Console.WriteLine(text); else Console.Write(text);
     Console.ResetColor();
-
-    messages.Add(new(ChatRole.User, "You have reached the tool step limit. Present your Root Cause Analysis and Proposed Fix Plan now using the information already gathered."));
-
-    // Pass no tools so the model is forced to produce a text response
-    var finalResponse = await client.GetResponseAsync(messages, new ChatOptions());
-    messages.AddMessages(finalResponse);
-    Console.WriteLine($"\n{finalResponse.Text}");
 }
 
-static bool ConfirmWriteAction(FunctionCallContent call)
+static string LoadRunbooks(string? category)
 {
-    Console.ForegroundColor = ConsoleColor.Yellow;
-    Console.Write($"Approve write tool '{call.Name}'? [y/N]: ");
-    Console.ResetColor();
-    return Console.ReadLine()?.Trim().Equals("y", StringComparison.OrdinalIgnoreCase) == true;
-}
+    var sb = new StringBuilder();
+    var dirs = new List<string> { Path.Combine("reference", "runbooks", "common") };
+    if (!string.IsNullOrWhiteSpace(category)) dirs.Add(Path.Combine("reference", "runbooks", category));
 
-static Dictionary<string, string> ResolvePlaceholders(Dictionary<string, string>? headers, IConfiguration config)
-{
-    var resolved = new Dictionary<string, string>();
-    if (headers is null) return resolved;
+    foreach (var dir in dirs.Where(Directory.Exists))
+        foreach (var file in Directory.EnumerateFiles(dir, "*.md", SearchOption.AllDirectories))
+            sb.AppendLine($"### {Path.GetRelativePath("reference/runbooks", file)}\n{File.ReadAllText(file)}\n\n---\n");
 
-    foreach (var (key, value) in headers)
-    {
-        resolved[key] = Regex.Replace(value, @"\$\{(\w+)\}", match =>
-            config[match.Groups[1].Value]
-            ?? throw new InvalidOperationException($"Missing secret/env var '{match.Groups[1].Value}' referenced in header '{key}'."));
-    }
-    return resolved;
-}
-
-static string? GetArgValue(string[] args, string flag)
-{
-    var idx = Array.IndexOf(args, flag);
-    return idx >= 0 && idx + 1 < args.Length ? args[idx + 1] : null;
-}
-
-static string FindRepoRoot()
-{
-    var dir = new DirectoryInfo(Directory.GetCurrentDirectory());
-    while (dir is not null)
-    {
-        if (File.Exists(Path.Combine(dir.FullName, "appsettings.json")) &&
-            Directory.Exists(Path.Combine(dir.FullName, "src")))
-        {
-            return dir.FullName;
-        }
-        dir = dir.Parent;
-    }
-    throw new DirectoryNotFoundException("Could not locate repo root containing appsettings.json and src/.");
-}
-
-static void CompactToolHistory(List<ChatMessage> messages)
-{
-    for (int i = 0; i < messages.Count; i++)
-    {
-        if (messages[i].Role != ChatRole.Tool) continue;
-
-        for (int j = 0; j < messages[i].Contents.Count; j++)
-        {
-            if (messages[i].Contents[j] is FunctionResultContent frc &&
-                frc.Result?.ToString() is { Length: > 200 } text)
-            {
-                messages[i].Contents[j] = new FunctionResultContent(
-                    frc.CallId,
-                    $"[Compacted previous tool output ({text.Length} chars). Re-call tool if needed.]");
-            }
-        }
-    }
+    return sb.Length > 0 ? sb.ToString() : "No matching runbooks found.";
 }
 
 static string ExtractRelevantLogLines(string rawLog, int maxChars)
 {
-    // Unescape JSON-encoded newlines if the MCP tool returned a JSON wrapper
     var unescaped = rawLog.Replace("\\r\\n", "\n").Replace("\\n", "\n");
     var lines = unescaped.Split('\n');
+    var errorPattern = new Regex(@"(##\[error\]|error\s+TS\d+|npm\s+ERR!|\bERR_|Error:|Build failed|Failed to|Exception|SyntaxError|Cannot find|exit code [1-9]|410 Gone)", RegexOptions.IgnoreCase);
+    var selected = new SortedSet<int>();
 
-    var errorPattern = new Regex(
-        @"(##\[error\]|error\s+TS\d+|npm\s+ERR!|\bERR_|Error:|Build failed|Failed to|Exception|SyntaxError|Cannot find|exit code [1-9])",
-        RegexOptions.IgnoreCase);
-
-    var selectedIndices = new SortedSet<int>();
     for (int i = 0; i < lines.Length; i++)
-    {
         if (errorPattern.IsMatch(lines[i]))
-        {
-            // Keep 2 lines before and 4 lines after each error line for context
-            for (int j = Math.Max(0, i - 2); j <= Math.Min(lines.Length - 1, i + 4); j++)
-            {
-                selectedIndices.Add(j);
-            }
-        }
-    }
+            for (int j = Math.Max(0, i - 2); j <= Math.Min(lines.Length - 1, i + 4); j++) selected.Add(j);
 
-    if (selectedIndices.Count == 0)
+    if (selected.Count == 0)
+        return unescaped.Length > maxChars ? "...[tail]...\n" + unescaped[^maxChars..] : unescaped;
+
+    var extracted = string.Join("\n", selected.Select(idx => lines[idx]));
+    return extracted.Length > maxChars ? "...[truncated]...\n" + extracted[^maxChars..] : extracted;
+}
+
+static string StripMarkdownFences(string text)
+{
+    var t = text.Trim();
+    if (t.StartsWith("```"))
     {
-        // Fallback if no error keywords matched: return the tail
-        return unescaped.Length > maxChars
-            ? "...[no error keywords matched; showing tail]...\n" + unescaped[^maxChars..]
-            : unescaped;
+        var nl = t.IndexOf('\n');
+        if (nl >= 0) t = t[(nl + 1)..];
+        if (t.EndsWith("```")) t = t[..^3];
     }
+    return t.Trim();
+}
 
-    var extracted = string.Join("\n", selectedIndices.Select(idx => lines[idx]));
-    return extracted.Length > maxChars
-        ? "...[truncated extracted errors]...\n" + extracted[^maxChars..]
-        : extracted;
+static Dictionary<string, string> ResolvePlaceholders(Dictionary<string, string>? headers, IConfiguration config) =>
+    headers?.ToDictionary(
+        kv => kv.Key,
+        kv => Regex.Replace(kv.Value, @"\$\{(\w+)\}", m =>
+            config[m.Groups[1].Value] ?? throw new InvalidOperationException($"Missing secret '{m.Groups[1].Value}'.")))
+    ?? [];
+
+static string? GetArgValue(string[] args, string flag) =>
+    Array.IndexOf(args, flag) is var idx && idx >= 0 && idx + 1 < args.Length ? args[idx + 1] : null;
+
+static string FindRepoRoot()
+{
+    for (var dir = new DirectoryInfo(Directory.GetCurrentDirectory()); dir is not null; dir = dir.Parent)
+        if (File.Exists(Path.Combine(dir.FullName, "appsettings.json")) && Directory.Exists(Path.Combine(dir.FullName, "src")))
+            return dir.FullName;
+
+    throw new DirectoryNotFoundException("Could not locate repo root containing appsettings.json and src/.");
 }
